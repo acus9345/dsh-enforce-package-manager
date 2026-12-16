@@ -126,3 +126,13 @@ test('PowerShell spellings: npm.cmd, full paths, & and Set-Location', () => {
   const moved = simpleCommands('Set-Location web; npm i react')
   assert.deepEqual(moved.map(c => c.cd), [['web']])
 })
+
+test('pip inline -r/--requirement/--editable flags and subshell cd are handled', () => {
+  assert.match(suggest('pip install --requirement=dev.txt', py('uv'))!, /^uv add -r dev\.txt/)
+  assert.match(suggest('pip install -rdev.txt', py('uv'))!, /^uv add -r dev\.txt/)
+  assert.equal(suggest('pip install --editable=.', py('uv')), 'uv sync')
+  assert.equal(suggest('pip install -e.', py('uv')), 'uv sync')
+
+  const subshell = simpleCommands('(cd apps/web && npm install zod)')
+  assert.deepEqual(subshell.map(c => [c.argv, c.cd]), [[['npm', 'install', 'zod'], ['apps/web']]])
+})

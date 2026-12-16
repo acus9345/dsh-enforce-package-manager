@@ -240,9 +240,17 @@ function parsePip(args: string[]): PyIntent | undefined {
   if (sub !== 'install') return undefined
   // Installing into the user site, or upgrading the installers themselves, is not a project dependency.
   if (rest.includes('--user')) return undefined
-  const r = rest.findIndex(a => a === '-r' || a === '--requirement')
-  if (r !== -1) return { action: 'requirements', packages: [], requirements: rest[r + 1] ?? 'requirements.txt', upgrade: false }
-  if (rest.includes('-e') || rest.includes('--editable')) return { action: 'editable', packages: [], upgrade: false }
+  const r = rest.findIndex(a => a === '-r' || a === '--requirement' || a.startsWith('--requirement=') || (a.startsWith('-r') && a.length > 2))
+  if (r !== -1) {
+    const arg = rest[r]!
+    const reqFile = arg.startsWith('--requirement=') ? arg.slice('--requirement='.length)
+      : arg.startsWith('-r') && arg.length > 2 ? arg.slice(2)
+      : rest[r + 1]
+    return { action: 'requirements', packages: [], requirements: reqFile || 'requirements.txt', upgrade: false }
+  }
+  if (rest.some(a => a === '-e' || a === '--editable' || a.startsWith('--editable=') || (a.startsWith('-e') && a.length > 2))) {
+    return { action: 'editable', packages: [], upgrade: false }
+  }
   const valueFlags = new Set(['-i', '--index-url', '--extra-index-url', '-c', '--constraint', '-t', '--target', '--python-version', '--platform', '-f', '--find-links'])
   const packages: string[] = []
   for (let k = 0; k < rest.length; k += 1) {
@@ -305,7 +313,10 @@ export function simpleCommands(command: string): Array<{ argv: string[]; text: s
   const out: Array<{ argv: string[]; text: string; cd: string[] }> = []
   const cd: string[] = []
   for (const part of command.split(/&&|\|\||;|\n|\|/)) {
-    const words = (part.match(/'[^']*'|"(?:[^"\\]|\\.)*"|\S+/g) ?? []).map(w => w.replace(/^'(.*)'$/s, '$1').replace(/^"(.*)"$/s, '$1'))
+    const tokens = part.match(/'[^']*'|"(?:[^"\\]|\\.)*"|\S+/g) ?? []
+    if (tokens.length > 0 && tokens[0]!.startsWith('(')) tokens[0] = tokens[0]!.slice(1)
+    if (tokens.length > 0 && tokens.at(-1)!.endsWith(')') && !/^['"]/.test(tokens.at(-1)!)) tokens[tokens.length - 1] = tokens.at(-1)!.slice(0, -1)
+    const words = tokens.filter(Boolean).map(w => w.replace(/^'(.*)'$/s, '$1').replace(/^"(.*)"$/s, '$1'))
     while (words.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0]!)) words.shift()
     if (words[0] === 'sudo' || words[0] === 'command' || words[0] === 'exec' || words[0] === '&') words.shift()
     if (words.length === 0) continue
