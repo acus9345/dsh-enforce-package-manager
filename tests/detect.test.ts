@@ -3,7 +3,9 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { checkArgv, detectJs, detectPy, searchRoot, simpleCommands, type ProjectManagers } from '../src/detect.ts'
+import { apply } from '../src/index.ts'
+import { checkArgv, detectJs, detectPy, searchRoot, type ProjectManagers } from '../src/detect.ts'
+import { simpleCommands } from '../src/shared/shell.ts'
 
 const project = (files: Record<string, string>): string => {
   const dir = mkdtempSync(join(tmpdir(), 'pm-'))
@@ -135,4 +137,81 @@ test('pip inline -r/--requirement/--editable flags and subshell cd are handled',
 
   const subshell = simpleCommands('(cd apps/web && npm install zod)')
   assert.deepEqual(subshell.map(c => [c.argv, c.cd]), [[['npm', 'install', 'zod'], ['apps/web']]])
+})
+
+/** Run the plugin's hook on a command in a pnpm + uv repo whose `api` folder is an npm project. */
+const decide = async (command: string, tool = 'bash'): Promise<string> => {
+  const root = project({
+    'repo/.git/HEAD': '', 'repo/pnpm-lock.yaml': '', 'repo/uv.lock': '', 'repo/package.json': '{}',
+    'repo/api/package.json': '{}', 'repo/api/package-lock.json': '{}', 'repo/my app/package.json': '{}',
+  })
+  let hook: ((exec: unknown, next: () => Promise<unknown>) => Promise<{ kind: string; reason?: string }>) | undefined
+  apply({ on: (_event: string, f: typeof hook) => { hook = f } } as never, { mode: 'deny', javascript: true, python: true, shellTools: ['bash', 'pwsh'] })
+  const exec = { name: tool, arguments: { command }, agent: { session: { header: { cwd: join(root, 'repo') } } } }
+  const result = await hook!(exec, async () => ({ kind: 'allow' }))
+  return result.kind === 'allow' ? 'allow' : result.reason!.split('\n').at(-1)!.trim()
+}
+
+test('text that only mentions an install is not a command', async () => {
+  for (const command of [
+    'git commit -m "docs: clone it; npm install works"',
+    'echo "run: cd app && npm install zod"',
+    'cat > README.md <<EOF\n# Setup\nnpm install\nEOF',
+    "printf 'one\nnpm install\n' > notes.txt",
+    'ls # && npm install',
+  ]) assert.equal(await decide(command), 'allow', command)
+  assert.equal(await decide("@'\ndon't\nnpm install\n'@ | Set-Content README.md", 'pwsh'), 'allow')
+})
+
+test('the directory follows subshells, popd, cd - and Set-Location -Path', async () => {
+  for (const command of ['(cd api && npm ci) && pnpm install', 'pushd api && npm ci && popd && pnpm install', 'cd api && npm ci && cd - && pnpm install', 'cd -- api && npm ci']) {
+    assert.equal(await decide(command), 'allow', command)
+  }
+  assert.equal(await decide('(cd api && npm ci) && npm install zod'), 'pnpm add zod')
+  assert.equal(await decide('Set-Location -Path api; npm install', 'pwsh'), 'allow')
+  assert.equal(await decide('Push-Location api; npm ci; Pop-Location; npm install', 'pwsh'), 'pnpm install')
+})
+
+test('a cd to somewhere unknown or outside the repo does not use the repo manager', async () => {
+  for (const command of ['cd "$(mktemp -d)" && npm install zod', 'cd $(mktemp -d) && npm install zod', 'cd ~/other && npm install', 'cd "$HOME/other" && npm install']) {
+    assert.equal(await decide(command), 'allow', command)
+  }
+})
+
+test('--prefix and -C are checked against the folder they name', async () => {
+  for (const command of ['npm --prefix api ci', 'npm install --prefix api zod', 'npm -C api install']) assert.equal(await decide(command), 'allow', command)
+  assert.equal(await decide('pnpm -C api install'), 'npm --prefix api install')
+  assert.equal(await decide('npm install --prefix "my app" zod'), "pnpm -C 'my app' add zod")
+})
+
+test('redirections, comments and line continuations do not end up in the suggestion', async () => {
+  assert.equal(await decide('npm install 2>&1 | tail -5'), 'pnpm install')
+  assert.equal(await decide('npm install zod > log.txt 2>&1'), 'pnpm add zod')
+  assert.equal(await decide('npm install # deps'), 'pnpm install')
+  assert.equal(await decide('npm install \\\n  zod \\\n  react'), 'pnpm add zod react')
+  assert.equal(await decide('pip install requests 2>&1'), 'uv add requests')
+  assert.equal(await decide('npm install `\n  zod *> log.txt', 'pwsh'), 'pnpm add zod')
+})
+
+test('suggested packages are quoted, and option values are not packages', () => {
+  assert.equal(suggest('npm install "react@>=18"', js('pnpm')), "pnpm add 'react@>=18'")
+  assert.equal(suggest('pip install "foo; python_version<\'3.9\'"', py('uv')), 'uv add "foo; python_version<\'3.9\'"')
+  assert.equal(suggest('npm install --loglevel error', js('pnpm')), 'pnpm install')
+  assert.equal(suggest('pip install --trusted-host pypi.org requests', py('uv')), 'uv add requests')
+})
+
+test('peer, optional and prod flags use the target manager\'s spelling', () => {
+  assert.equal(suggest('npm i --save-peer react', js('pnpm')), 'pnpm add --save-peer react')
+  assert.equal(suggest('npm i -O fsevents', js('pnpm')), 'pnpm add -O fsevents')
+  assert.equal(suggest('npm i -P zod', js('pnpm')), 'pnpm add zod')
+  assert.equal(suggest('yarn add -P react', js('npm')), 'npm install --save-peer react')
+  assert.equal(suggest('pnpm add -O fsevents', js('yarn')), 'yarn add --optional fsevents')
+  assert.equal(suggest('npm i --location=global typescript', js('pnpm')), undefined)
+})
+
+test('an install behind &, a keyword or a wrapper is still seen', async () => {
+  for (const command of ['npm run build & npm install zod', 'if true; then npm install zod; fi', '{ npm install zod; }', 'env CI=1 npm install zod', 'FOO="a b" npm install zod', 'sudo -E npm install zod']) {
+    assert.equal(await decide(command), 'pnpm add zod', command)
+  }
+  assert.equal(await decide('if (Test-Path package.json) { npm install zod }', 'pwsh'), 'pnpm add zod')
 })

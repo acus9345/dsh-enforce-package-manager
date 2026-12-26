@@ -144,10 +144,10 @@ interface JsIntent {
 
 /** Flags that take a value, per source manager; the value must not be read as a package. */
 const JS_VALUE_FLAGS: Record<JsManager, Record<string, 'dir' | 'workspace' | 'skip'>> = {
-  npm: { '--prefix': 'dir', '-C': 'dir', '-w': 'workspace', '--workspace': 'workspace', '--registry': 'skip', '--cache': 'skip', '--tag': 'skip', '--userconfig': 'skip', '--omit': 'skip', '--include': 'skip' },
-  pnpm: { '-C': 'dir', '--dir': 'dir', '--filter': 'workspace', '-F': 'workspace', '--registry': 'skip', '--store-dir': 'skip' },
-  yarn: { '--cwd': 'dir', '--registry': 'skip', '--mode': 'skip' },
-  bun: { '--cwd': 'dir', '--registry': 'skip', '--backend': 'skip' },
+  npm: { '--prefix': 'dir', '-C': 'dir', '-w': 'workspace', '--workspace': 'workspace', '--registry': 'skip', '--cache': 'skip', '--tag': 'skip', '--userconfig': 'skip', '--omit': 'skip', '--include': 'skip', '--loglevel': 'skip', '--audit-level': 'skip', '--before': 'skip', '--cpu': 'skip', '--os': 'skip', '--libc': 'skip', '--fetch-retries': 'skip', '--fetch-timeout': 'skip', '--install-strategy': 'skip', '--maxsockets': 'skip', '--node-options': 'skip', '--otp': 'skip', '--proxy': 'skip', '--https-proxy': 'skip', '--save-prefix': 'skip', '--script-shell': 'skip' },
+  pnpm: { '-C': 'dir', '--dir': 'dir', '--filter': 'workspace', '-F': 'workspace', '--registry': 'skip', '--store-dir': 'skip', '--loglevel': 'skip', '--reporter': 'skip', '--network-concurrency': 'skip', '--child-concurrency': 'skip', '--modules-dir': 'skip', '--lockfile-dir': 'skip', '--virtual-store-dir': 'skip', '--cpu': 'skip', '--os': 'skip', '--libc': 'skip' },
+  yarn: { '--cwd': 'dir', '--registry': 'skip', '--mode': 'skip', '--network-timeout': 'skip', '--network-concurrency': 'skip', '--modules-folder': 'skip', '--cache-folder': 'skip', '--mutex': 'skip' },
+  bun: { '--cwd': 'dir', '--registry': 'skip', '--backend': 'skip', '--cache-dir': 'skip', '--network-concurrency': 'skip', '--omit': 'skip', '--linker': 'skip' },
 }
 
 const JS_ACTIONS: Record<JsManager, Record<string, JsIntent['action']>> = {
@@ -191,7 +191,7 @@ function parseJs(manager: JsManager, argv: string[]): JsIntent | undefined {
     }
     if (!a.startsWith('-')) packages.push(a)
   }
-  const global = flag('-g', '--global', 'global')
+  const global = flag('-g', '--global', '--location=global', 'global')
   const intent: JsIntent = {
     action: action === 'add' && packages.length === 0 ? 'install-all' : action,
     packages,
@@ -199,22 +199,32 @@ function parseJs(manager: JsManager, argv: string[]): JsIntent | undefined {
     global,
     exact: flag('-E', '--save-exact', '--exact'),
     optional: flag('-O', '--save-optional', '--optional'),
-    peer: flag('--save-peer', '--peer', '-P'),
+    // `-P` is --peer in yarn, but --save-prod (the default) in npm and pnpm.
+    peer: flag('--save-peer', '--peer') || (manager === 'yarn' && flag('-P')),
     ...(dir === undefined ? {} : { dir }),
     ...(workspace === undefined ? {} : { workspace }),
   }
   return intent
 }
 
+/** Quote a word for the suggested command when the shell would split it or read `>=18` as a redirection. */
+function quote(word: string): string {
+  if (/^[\w@%+:,./^-]+$/.test(word) || word.startsWith('$')) return word
+  return /['$]/.test(word) ? `"${word}"` : `'${word}'`
+}
+
 function renderJs(target: JsManager, i: JsIntent): string {
-  const flags = [i.dev ? '-D' : '', i.exact ? (target === 'yarn' ? '--exact' : '-E') : '', i.optional ? (target === 'npm' ? '-O' : '--optional') : '', i.peer ? (target === 'npm' ? '--save-peer' : '--peer') : ''].filter(Boolean)
-  const pkgs = i.packages.join(' ')
+  // npm and pnpm share the `--save-*` flags; yarn and bun use the short names.
+  const saves = target === 'npm' || target === 'pnpm'
+  const flags = [i.dev ? '-D' : '', i.exact ? (target === 'yarn' ? '--exact' : '-E') : '', i.optional ? (saves ? '-O' : '--optional') : '', i.peer ? (saves ? '--save-peer' : '--peer') : ''].filter(Boolean)
+  const pkgs = i.packages.map(quote).join(' ')
+  const dir = quote(i.dir ?? '')
   const where = i.dir !== undefined
-    ? { npm: `--prefix ${i.dir}`, pnpm: `-C ${i.dir}`, yarn: `--cwd ${i.dir}`, bun: `--cwd ${i.dir}` }[target]
+    ? { npm: `--prefix ${dir}`, pnpm: `-C ${dir}`, yarn: `--cwd ${dir}`, bun: `--cwd ${dir}` }[target]
     : i.workspace !== undefined
       ? { npm: `-w ${i.workspace}`, pnpm: `--filter ${i.workspace}`, yarn: `workspace ${i.workspace}`, bun: `--filter ${i.workspace}` }[target]
       : ''
-  const join = (...parts: string[]): string => parts.filter(Boolean).join(' ').replace(/^(npm|pnpm|yarn|bun) /, where === '' ? '$1 ' : `$1 ${where} `)
+  const join = (...parts: string[]): string => parts.filter(Boolean).join(' ').replace(/^(npm|pnpm|yarn|bun) /, () => (where === '' ? `${target} ` : `${target} ${where} `))
   switch (i.action) {
     case 'install-all': return join(`${target} install`)
     case 'ci': return join({ npm: 'npm ci', pnpm: 'pnpm install --frozen-lockfile', yarn: 'yarn install --frozen-lockfile  # Yarn Berry: yarn install --immutable', bun: 'bun install --frozen-lockfile' }[target])
@@ -251,7 +261,8 @@ function parsePip(args: string[]): PyIntent | undefined {
   if (rest.some(a => a === '-e' || a === '--editable' || a.startsWith('--editable=') || (a.startsWith('-e') && a.length > 2))) {
     return { action: 'editable', packages: [], upgrade: false }
   }
-  const valueFlags = new Set(['-i', '--index-url', '--extra-index-url', '-c', '--constraint', '-t', '--target', '--python-version', '--platform', '-f', '--find-links'])
+  const valueFlags = new Set(['-i', '--index-url', '--extra-index-url', '-c', '--constraint', '-t', '--target', '--python-version', '--platform', '-f', '--find-links',
+    '--trusted-host', '--timeout', '--retries', '--proxy', '--progress-bar', '--log', '--cache-dir', '--src', '--prefix', '--root', '--no-binary', '--only-binary', '--abi', '--implementation', '--root-user-action', '--exists-action', '--cert', '--client-cert', '-C', '--config-settings', '--upgrade-strategy', '--report'])
   const packages: string[] = []
   for (let k = 0; k < rest.length; k += 1) {
     const a = rest[k]!
@@ -265,7 +276,7 @@ function parsePip(args: string[]): PyIntent | undefined {
 }
 
 function renderPy(target: PyManager, i: PyIntent): string {
-  const pkgs = i.packages.map(p => (/[<>=!~ ]/.test(p) ? `'${p}'` : p)).join(' ')
+  const pkgs = i.packages.map(quote).join(' ')
   switch (i.action) {
     case 'add': return { uv: `uv add ${pkgs}`, poetry: `poetry add ${pkgs}`, pipenv: `pipenv install ${pkgs}`, pdm: `pdm add ${pkgs}`, pip: `pip install ${pkgs}` }[target]
     case 'remove': return { uv: `uv remove ${pkgs}`, poetry: `poetry remove ${pkgs}`, pipenv: `pipenv uninstall ${pkgs}`, pdm: `pdm remove ${pkgs}`, pip: `pip uninstall ${pkgs}` }[target]
@@ -276,6 +287,9 @@ function renderPy(target: PyManager, i: PyIntent): string {
 
 const JS_MANAGERS = new Set<string>(['npm', 'pnpm', 'yarn', 'bun'])
 
+/** `C:\\Program Files\\nodejs\\npm.cmd` and `pip.exe` are npm and pip. */
+const programName = (argv: string[]): string => (argv[0] ?? '').split(/[/\\]/).at(-1)!.toLowerCase().replace(/\.(?:exe|cmd|bat|ps1)$/, '')
+
 /**
  * Check one simple command (argv) against the detected managers.
  * @param argv - program and arguments.
@@ -284,8 +298,7 @@ const JS_MANAGERS = new Set<string>(['npm', 'pnpm', 'yarn', 'bun'])
  * @returns the mismatch, or undefined when the command is fine.
  */
 export function checkArgv(argv: string[], managers: ProjectManagers, text: string): Mismatch | undefined {
-  // `C:\\Program Files\\nodejs\\npm.cmd` and `pip.exe` are npm and pip.
-  const prog = (argv[0] ?? '').split(/[/\\]/).at(-1)!.toLowerCase().replace(/\.(?:exe|cmd|bat|ps1)$/, '')
+  const prog = programName(argv)
   if (managers.js !== undefined && JS_MANAGERS.has(prog) && prog !== managers.js.manager) {
     const intent = parseJs(prog as JsManager, argv.slice(1))
     if (intent !== undefined && !intent.global) {
@@ -305,27 +318,12 @@ export function checkArgv(argv: string[], managers: ProjectManagers, text: strin
 }
 
 /**
- * Split a command line into argv lists (quotes respected; `cd dir &&` tracked).
- * @param command - raw shell text.
- * @returns each simple command with the directory it runs in, relative to the start.
+ * The folder a JavaScript command names itself (`npm --prefix api ci`), whose
+ * manager counts instead of the one for the directory the command runs in.
+ * @param argv - program and arguments.
+ * @returns the folder as written, or undefined.
  */
-export function simpleCommands(command: string): Array<{ argv: string[]; text: string; cd: string[] }> {
-  const out: Array<{ argv: string[]; text: string; cd: string[] }> = []
-  const cd: string[] = []
-  for (const part of command.split(/&&|\|\||;|\n|\|/)) {
-    const tokens = part.match(/'[^']*'|"(?:[^"\\]|\\.)*"|\S+/g) ?? []
-    if (tokens.length > 0 && tokens[0]!.startsWith('(')) tokens[0] = tokens[0]!.slice(1)
-    if (tokens.length > 0 && tokens.at(-1)!.endsWith(')') && !/^['"]/.test(tokens.at(-1)!)) tokens[tokens.length - 1] = tokens.at(-1)!.slice(0, -1)
-    const words = tokens.filter(Boolean).map(w => w.replace(/^'(.*)'$/s, '$1').replace(/^"(.*)"$/s, '$1'))
-    while (words.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0]!)) words.shift()
-    if (words[0] === 'sudo' || words[0] === 'command' || words[0] === 'exec' || words[0] === '&') words.shift()
-    if (words.length === 0) continue
-    // PowerShell's Set-Location / sl / pushd move the same way `cd` does.
-    if (/^(?:cd|set-location|sl|chdir|pushd)$/i.test(words[0]!) && words[1] !== undefined) {
-      cd.push(words[1])
-      continue
-    }
-    out.push({ argv: words, text: part.trim(), cd: [...cd] })
-  }
-  return out
+export function jsTargetDir(argv: string[]): string | undefined {
+  const prog = programName(argv)
+  return JS_MANAGERS.has(prog) ? parseJs(prog as JsManager, argv.slice(1))?.dir : undefined
 }

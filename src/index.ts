@@ -15,10 +15,12 @@ import { isAbsolute, resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import Schema from '@deepseek-ai/schemastery'
 import type { PreToolDecision, ToolExecution } from '@deepseek-ai/dsh-tools'
-import { checkArgv, detectJs, detectPy, searchRoot, simpleCommands, type Mismatch, type ProjectManagers } from './detect.ts'
+import { checkArgv, detectJs, detectPy, jsTargetDir, searchRoot, type Mismatch, type ProjectManagers } from './detect.ts'
 import { resolveConfig } from './shared/live.ts'
+import { commandDir, simpleCommands } from './shared/shell.ts'
 
-export { checkArgv, detectJs, detectPy, searchRoot, simpleCommands } from './detect.ts'
+export { checkArgv, detectJs, detectPy, searchRoot } from './detect.ts'
+export { simpleCommands } from './shared/shell.ts'
 export type { Mismatch, ProjectManagers, JsManager, PyManager } from './detect.ts'
 
 export const name = 'enforce-package-manager'
@@ -66,12 +68,13 @@ export function apply(ctx: Context, config: Config): void {
     if (typeof args?.command !== 'string') return next()
     const workspace = exec.agent?.session.header.cwd ?? process.cwd()
     const base = typeof args.workdir === 'string' ? (isAbsolute(args.workdir) ? args.workdir : resolve(workspace, args.workdir)) : workspace
-    for (const simple of simpleCommands(args.command)) {
-      const dir = simple.cd.reduce((d, c) => resolve(d, c.replaceAll('\\', '/')), base)
-      const root = searchRoot(dir, workspace)
+    for (const simple of simpleCommands(args.command, exec.name === 'pwsh' ? 'powershell' : 'posix')) {
+      const dir = commandDir(base, simple.cd)
+      const target = jsTargetDir(simple.argv)
+      const jsDir = target === undefined || dir === undefined ? dir : commandDir(dir, [target])
       const managers: ProjectManagers = {
-        ...(cfg.javascript ? { js: detectJs(dir, root) } : {}),
-        ...(cfg.python ? { py: detectPy(dir, root) } : {}),
+        ...(cfg.javascript && jsDir !== undefined ? { js: detectJs(jsDir, searchRoot(jsDir, workspace)) } : {}),
+        ...(cfg.python && dir !== undefined ? { py: detectPy(dir, searchRoot(dir, workspace)) } : {}),
       }
       const mismatch = checkArgv(simple.argv, managers, simple.text)
       if (mismatch === undefined) continue
